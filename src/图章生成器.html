@@ -390,6 +390,7 @@ function render(g){
     paintObj(g, P.inner, gg => {
       gg.strokeStyle = P.inner.color;
       gg.lineWidth = +P.inner.stroke;
+      gg.lineJoin = 'round';
       framePath(gg, P.frame.shape, +P.inner.w, +P.inner.h, cx, cy);
       gg.stroke();
     });
@@ -666,6 +667,44 @@ const NUM_CTL = {};
 const CHECK_CTL = {};   // 复选框：预设/外部改动后要回写勾选状态
 const SEG_CTL = {};     // 分段按钮：同上
 
+/* ---- 文字的「整串中心角」对齐 ----
+   环排的 startAngle 是「首字角」，弧排的 startAngle 是「整串中心角」。
+   不换算的话：
+     · 弧排·顶部（startAngle=0）切到环排 → 0° 被当成首字角，整串从 12 点向右歪；
+     · 环排改字数 / 改每字角度 → 串中心跟着变，文字不再居中（改少了偏左、改多了偏右）。
+   所以：环排下改 content / stepAngle 时保持串中心不变；
+         环排 ↔ 弧排 互切时按中心角换算 startAngle。
+   autoStep（均分整圈）没有「中心」概念，不参与换算。 */
+function ringCenterOf(t){
+  if(t.mode !== 'ring' || t.autoStep) return null;
+  const n = [...String(t.content || '')].length;
+  if(n < 1) return null;
+  return (+t.startAngle || 0) + (n - 1) * (+t.stepAngle || 0) / 2;
+}
+function ringCenterTo(t, center){
+  if(center === null || center === undefined) return;
+  if(t.mode !== 'ring' || t.autoStep) return;
+  const n = [...String(t.content || '')].length;
+  if(n < 1) return;
+  t.startAngle = Math.round((center - (n - 1) * (+t.stepAngle || 0) / 2) * 1e6) / 1e6;
+}
+function convertTextMode(t, from, to){
+  if(!t || from === to) return;
+  if(from === 'ring' && to === 'arc'){
+    const c = ringCenterOf(t);
+    if(c !== null) t.startAngle = Math.round(c * 1e6) / 1e6;
+  }else if(from === 'arc' && to === 'ring'){
+    if(t.autoStep) return;
+    const c = +t.startAngle || 0;
+    const n = [...String(t.content || '')].length;
+    if(n >= 1) t.startAngle = Math.round((c - (n - 1) * (+t.stepAngle || 0) / 2) * 1e6) / 1e6;
+  }
+}
+function syncNum(path){
+  const c = NUM_CTL[path];
+  if(c) c.n.value = c.fmt(+getP(path) || 0);
+}
+
 function ctlRange(path, min, max, step, unit){
   const wrap = document.createElement('div');
   wrap.style.cssText = 'display:flex;align-items:center;gap:7px;width:100%';
@@ -714,9 +753,25 @@ function refreshCtlValues(){
 function ctlNum(path, min, max, step, unit, label){
   const n = document.createElement('input');
   n.type = 'number'; n.min = min; n.max = max; n.step = step;
-  const fmt = v => (+v).toFixed(step < 1 ? 1 : 0);
+  // 原来 step≥1 时一律 toFixed(0)：startAngle 的默认值 -103.5 会显示成「-104」，
+  // 与实际参数不符；改成整数就显示整数、带小数就按原值（最多 2 位）显示。
+  const fmt = v => {
+    const x = +v || 0;
+    const r = Math.round(x * 100) / 100;
+    return String(r);
+  };
   n.value = fmt(+getP(path) || 0);
-  n.oninput = () => { setP(path, +n.value || 0); paint(); };
+  n.oninput = () => {
+    const mm = path.match(/^texts\.(\d+)\.stepAngle$/);
+    let t = null, center = null;
+    if(mm){ t = P.texts[+mm[1]]; center = ringCenterOf(t); }
+    setP(path, +n.value || 0);
+    if(t){
+      ringCenterTo(t, center);
+      syncNum(`texts.${mm[1]}.startAngle`);
+    }
+    paint();
+  };
   NUM_CTL[path] = {n, fmt};
   return row(label, n, unit);
 }
@@ -737,7 +792,20 @@ function ctlText(path, label, placeholder){
   const i = document.createElement('input');
   i.type = 'text'; i.value = getP(path) || '';
   i.placeholder = placeholder || '';
-  i.oninput = () => { setP(path, i.value); paint(); };
+  i.oninput = () => {
+    // 改字数要保住环排的「整串中心角」，否则文字会整体偏到一边
+    const mm = path.match(/^texts\.(\d+)\.content$/);
+    if(mm){
+      const t = P.texts[+mm[1]];
+      const center = ringCenterOf(t);
+      setP(path, i.value);
+      ringCenterTo(t, center);
+      syncNum(`texts.${mm[1]}.startAngle`);
+    }else{
+      setP(path, i.value);
+    }
+    paint();
+  };
   return row(label, i);
 }
 
@@ -804,7 +872,20 @@ function ctlSeg(path, opts, label){
   opts.forEach(([v,t]) => {
     const b = document.createElement('button');
     b.textContent = t; b.dataset.v = v;
-    b.onclick = () => { setP(path, v); paintSeg(); paint(); };
+    b.onclick = () => {
+      // 切排列方式时按「整串中心角」换算 startAngle，文字不会因为意义变了而跳位
+      const mm = path.match(/^texts\.(\d+)\.mode$/);
+      if(mm){
+        const tt = P.texts[+mm[1]];
+        const old = tt.mode;
+        convertTextMode(tt, old, v);
+        setP(path, v);
+        syncNum(`texts.${mm[1]}.startAngle`);
+      }else{
+        setP(path, v);
+      }
+      paintSeg(); paint();
+    };
     seg.appendChild(b);
   });
   paintSeg();

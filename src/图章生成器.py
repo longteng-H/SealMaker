@@ -304,10 +304,51 @@ def set_path(P, path, value):
         cur[last] = value
 
 
+def ring_center_of(t):
+    """环排字符串的「整串中心角」。autoStep（均分整圈）没有中心概念 → None。
+
+    环排的 startAngle 是首字角（Web 版同式 a_i = startAngle + i·stepAngle），
+    而弧排的 startAngle 是串中心角。改字数 / 改步进 / 切排列时要对齐这个中心，
+    否则整串文字会偏到一边（6 个字套 10 个字的 -103.5°：中心从 0° 歪到 -46°）。
+    与 Web 版 ringCenterOf() 对应。
+    """
+    if t.get("mode") != "ring" or t.get("autoStep"):
+        return None
+    n = len(str(t.get("content") or ""))
+    if n < 1:
+        return None
+    return float(t.get("startAngle") or 0) + (n - 1) * float(t.get("stepAngle") or 0) / 2.0
+
+
+def ring_center_to(t, center):
+    """反算 startAngle 使整串中心角 = center。与 Web 版 ringCenterTo() 对应。"""
+    if center is None or t.get("mode") != "ring" or t.get("autoStep"):
+        return
+    n = len(str(t.get("content") or ""))
+    if n < 1:
+        return
+    t["startAngle"] = round(center - (n - 1) * float(t.get("stepAngle") or 0) / 2.0, 6)
+
+
+def convert_text_mode(t, old, new):
+    """环排 ↔ 弧排 切换时换算 startAngle（两种模式下同一个字段含义不同）。"""
+    if old == new:
+        return
+    if old == "ring" and new == "arc":
+        c = ring_center_of(t)
+        if c is not None:
+            t["startAngle"] = round(c, 6)
+    elif old == "arc" and new == "ring":
+        if t.get("autoStep"):
+            return
+        c = float(t.get("startAngle") or 0)
+        n = len(str(t.get("content") or ""))
+        if n >= 1:
+            t["startAngle"] = round(c - (n - 1) * float(t.get("stepAngle") or 0) / 2.0, 6)
+
+
 def scale_content(P, k):
     """等比缩放「内容」：位置、尺寸、线宽都乘同一个系数。
-
-    线宽也缩放——只缩几何不缩线宽的话，10mm 的小章上 1.2mm 的圆环会变成甜甜圈。
     不缩放的三类：外框宽高（它是缩放的驱动）、留白（纸边距）、DPI。
     与 Web 版 scaleContent() 逐字段对应。
     """
@@ -369,25 +410,39 @@ def star_vertices(cx, cy, R, ratio, n=5):
 
 # ---------------------------------------------------------------- 渲染
 def draw_frame(d, shape, w, h, cx, cy, sw, color):
-    """w/h/sw 均为像素。"""
+    """w/h/sw 均为像素。描边位置对齐 Canvas 的 stroke()：以路径为中线向两侧各扩 sw/2。
+
+    Pillow 的 ellipse / rectangle 描边是「向内」画的（bbox 就是外缘），如果直接按路径
+    bbox 画，外框比 Web 版小一个线宽、内缘又多出一个线宽（300DPI 下实测四边各差 7px）。
+    所以这里先把 bbox 向外扩半个线宽。
+    diamond / triangle 走 d.line（居中粗线），但 Pillow 的 joint="curve" 在锐角顶点盖不满，
+    再在每个顶点补一个半径 sw/2 的实心圆，才等于 Canvas 的 lineJoin="round"。
+    """
     if sw <= 0:
         return
     sw = max(1, int(round(sw)))
+    half = sw / 2.0
     if shape == "circle":
         # 圆章：宽度即直径，高度不参与（与 design_box 的取法一致）
-        r = w / 2
+        r = w / 2 + half
         d.ellipse([cx - r, cy - r, cx + r, cy + r], outline=color, width=sw)
     elif shape == "ellipse":
-        d.ellipse([cx - w / 2, cy - h / 2, cx + w / 2, cy + h / 2], outline=color, width=sw)
+        d.ellipse([cx - w / 2 - half, cy - h / 2 - half,
+                   cx + w / 2 + half, cy + h / 2 + half], outline=color, width=sw)
     elif shape == "rect":
-        d.rectangle([cx - w / 2, cy - h / 2, cx + w / 2, cy + h / 2], outline=color, width=sw)
+        d.rectangle([cx - w / 2 - half, cy - h / 2 - half,
+                     cx + w / 2 + half, cy + h / 2 + half], outline=color, width=sw)
     elif shape == "diamond":
         pts = [(cx, cy - h / 2), (cx + w / 2, cy), (cx, cy + h / 2), (cx - w / 2, cy)]
         d.line(pts + [pts[0]], fill=color, width=sw, joint="curve")
+        for px, py in pts:
+            d.ellipse([px - half, py - half, px + half, py + half], fill=color)
     elif shape == "triangle":
         pts = [(cx + (w / 2) * math.cos(math.radians(-90 + k * 120)),
                 cy + (h / 2) * math.sin(math.radians(-90 + k * 120))) for k in range(3)]
         d.line(pts + [pts[0]], fill=color, width=sw, joint="curve")
+        for px, py in pts:
+            d.ellipse([px - half, py - half, px + half, py + half], fill=color)
 
 
 def _char_layer(ch, font, fill, bold, real_bold, S):
@@ -530,8 +585,10 @@ def _draw_axis(img, ax, cx, cy, S):
     if ah <= ax["stroke"] * S:
         d.line([px - aw / 2, py, px + aw / 2, py], fill=color, width=sw)
     else:
-        d.rectangle([px - aw / 2, py - ah / 2, px + aw / 2, py + ah / 2],
-                    outline=color, width=sw)
+        # 同 draw_frame：Pillow 的 rectangle 描边向内，外扩半个线宽才等于 Canvas 的居中描边
+        half = sw / 2.0
+        d.rectangle([px - aw / 2 - half, py - ah / 2 - half,
+                     px + aw / 2 + half, py + ah / 2 + half], outline=color, width=sw)
 
 
 def _draw_symbol(img, sy, cx, cy, S):
@@ -1202,7 +1259,12 @@ class App:
         except Exception:
             step = 1.0
         if step >= 1:
-            return str(int(round(v)))
+            # 原来是 int(round(v))：startAngle 的默认值 -103.5 会显示成「-104」，与实际参数不符。
+            # 现在整数显示整数、带小数按原值（最多 2 位）显示，与 Web 版 ctlNum 的 fmt 一致。
+            r = round(v)
+            if abs(v - r) < 1e-9:
+                return str(int(r))
+            return ("%.2f" % v).rstrip("0").rstrip(".")
         dec = max(0, min(3, int(math.ceil(-math.log10(step)))))
         return ("%.*f" % (dec, v)).rstrip("0").rstrip(".")
 
@@ -1232,7 +1294,29 @@ class App:
                 self._loading = was
         self.schedule()
 
+    def _show_num(self, path, val):
+        """把某个数字输入框的显示值同步成 val（不触发 on_change）。"""
+        info = self.vars.get(path)
+        if not info or info[0] != "num":
+            return
+        was = self._loading
+        self._loading = True
+        try:
+            info[1].set(self._fmt(val, info[2].get("step", 1)))
+        finally:
+            self._loading = was
+        sl = self.vars.get(path + "#slider")
+        if sl is not None:
+            sl.set(val)
+
     def on_seg(self, path, value):
+        parts = path.split(".")
+        if len(parts) == 3 and parts[0] == "texts" and parts[2] == "mode":
+            i = int(parts[1])
+            t = self.P["texts"][i]
+            # 环排↔弧排 的 startAngle 含义不同，切之前先换算，文字位置才不跳
+            convert_text_mode(t, t.get("mode"), value)
+            self._show_num("texts.%d.startAngle" % i, t["startAngle"])
         set_path(self.P, path, value)
         self._paint_seg(path, value)
         self.schedule()
@@ -1252,6 +1336,12 @@ class App:
         if not info:
             return
         kind = info[0]
+        ring_fix = None
+        parts = path.split(".")
+        if len(parts) == 3 and parts[0] == "texts" and parts[2] in ("content", "stepAngle"):
+            c = ring_center_of(self.P["texts"][int(parts[1])])
+            if c is not None:
+                ring_fix = (int(parts[1]), c)
         try:
             if kind == "num":
                 raw = info[1].get().strip()
@@ -1279,6 +1369,11 @@ class App:
                 set_path(self.P, path, ids[names.index(nm)] if nm in names else "")
         except Exception:
             return
+        if ring_fix:
+            i, c = ring_fix
+            t = self.P["texts"][i]
+            ring_center_to(t, c)          # 保持整串中心角不变，只重算 startAngle
+            self._show_num("texts.%d.startAngle" % i, t["startAngle"])
         if kind == "color":
             self._set_swatch(path, info[1].get())
         if path == "frame.shape":
